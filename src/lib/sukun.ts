@@ -2,10 +2,14 @@ export type Lang = "en" | "hi" | "gu";
 export type Category = "overcrowding" | "exiting" | "passed" | "waiting" | "other";
 export type Vote = "still" | "not" | "unsure";
 
+export type Service = "AMTS" | "BRTS";
+export type Direction = "towards_city" | "away_city";
+
 export interface Report {
   id: string;
   route: string;
   stop: string;
+  direction?: Direction;
   category: Category;
   note: string;
   createdAt: number;
@@ -62,10 +66,16 @@ export function parseUtterance(text: string): Parsed {
   return out;
 }
 
+/** "Any updates on Route 24?" → "24". Returns undefined if no single route is heard. */
+export function parseRouteQuery(text: string): string | undefined {
+  return parseUtterance(text).route;
+}
+
 export const EXPIRY_MS = 90 * 60 * 1000;
 
 export interface Group {
   key: string;
+  service: Service;
   route: string;
   stop: string;
   category: Category;
@@ -83,12 +93,21 @@ export function groupStatus(count: number, still: number, not: number, latest: n
   return "unconfirmed";
 }
 
-/** Similar reports (same route, stop and issue) become one update. */
+export const GROUP_WINDOW_MS = 45 * 60 * 1000;
+
+export function serviceOf(route: string): Service { return route.startsWith("BRTS") ? "BRTS" : "AMTS"; }
+export function expiresAt(r: Pick<Report, "createdAt">) { return r.createdAt + EXPIRY_MS; }
+
+/** Similar reports become one update only when route, stop, issue, direction (if both known) and time window match. */
 export function groupReports(reports: Report[], now: number): Group[] {
   const map = new Map<string, Report[]>();
-  for (const r of reports) {
-    const k = `${r.route}|${r.stop}|${r.category}`;
-    map.set(k, [...(map.get(k) ?? []), r]);
+  const sorted = [...reports].sort((a, b) => a.createdAt - b.createdAt);
+  const clusters: { base: string; dir?: Direction; last: number; key: string }[] = [];
+  for (const r of sorted) {
+    const base = `${r.route}|${r.stop}|${r.category}`;
+    const c = clusters.find((x) => x.base === base && r.createdAt - x.last <= GROUP_WINDOW_MS && (!x.dir || !r.direction || x.dir === r.direction));
+    if (c) { c.last = r.createdAt; c.dir = c.dir ?? r.direction; map.get(c.key)!.push(r); }
+    else { const key = `${base}|${r.createdAt}`; clusters.push({ base, dir: r.direction, last: r.createdAt, key }); map.set(key, [r]); }
   }
   return Array.from(map.entries())
     .map(([key, rs]) => {
@@ -96,7 +115,7 @@ export function groupReports(reports: Report[], now: number): Group[] {
       const latest = Math.max(...rs.map((r) => r.createdAt));
       const still = rs.reduce((a, r) => a + r.votes.still, 0);
       const not = rs.reduce((a, r) => a + r.votes.not, 0);
-      return { key, route: first.route, stop: first.stop, category: first.category, reports: rs, latest, still, not, status: groupStatus(rs.length, still, not, latest, now) };
+      return { key, service: serviceOf(first.route), route: first.route, stop: first.stop, category: first.category, reports: rs, latest, still, not, status: groupStatus(rs.length, still, not, latest, now) };
     })
     .sort((a, b) => (a.status === "expired" ? 1 : 0) - (b.status === "expired" ? 1 : 0) || b.latest - a.latest);
 }

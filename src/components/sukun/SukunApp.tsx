@@ -4,14 +4,16 @@ import {
   ChevronLeft, Info, ThumbsUp, ThumbsDown, HelpCircle, Sparkles, Leaf, Users, Clock, Trash2, Keyboard,
 } from "lucide-react";
 import {
-  DEMO_ROUTES, DEMO_STOPS, groupReports, parseUtterance, seedReports,
-  type Category, type Group, type Lang, type Report, type Vote,
+  DEMO_ROUTES, DEMO_STOPS, EXPIRY_MS, groupReports, parseRouteQuery, parseUtterance, seedReports, serviceOf,
+  type Category, type Direction, type Group, type Lang, type Report, type Vote,
 } from "@/lib/sukun";
 import { CATEGORY_LABEL, SAMPLE_PHRASES, SPEECH_LANG, STATUS_LABEL, T } from "./i18n";
-import { speak, useSpeech, type SpeechFail } from "./speech";
+import { speak, useSpeech, type SpeechFail, type SpeechPhase } from "./speech";
 import { cn } from "@/lib/utils";
 
 type Screen = "welcome" | "home" | "report" | "updates" | "near" | "mine";
+const STORE_KEY = "sukun-yatra-reports-v1";
+const LANG_KEY = "sukun-yatra-lang";
 const CATS: Category[] = ["overcrowding", "exiting", "passed", "waiting", "other"];
 
 export function SukunApp() {
@@ -20,12 +22,21 @@ export function SukunApp() {
   const [reports, setReports] = useState<Report[]>([]);
   const [now, setNow] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
+  const [loaded, setLoaded] = useState(false);
   const t = T[lang];
+
+  useEffect(() => { if (loaded) localStorage.setItem(STORE_KEY, JSON.stringify(reports)); }, [reports, loaded]);
+  useEffect(() => { if (loaded) localStorage.setItem(LANG_KEY, lang); }, [lang, loaded]);
 
   useEffect(() => {
     const n = Date.now();
     setNow(n);
-    setReports(seedReports(n));
+    let saved: Report[] | null = null;
+    try { saved = JSON.parse(localStorage.getItem(STORE_KEY) ?? "null") as Report[] | null; } catch { saved = null; }
+    setReports(saved ?? seedReports(n));
+    const l = localStorage.getItem(LANG_KEY);
+    if (l === "en" || l === "hi" || l === "gu") setLang(l);
+    setLoaded(true);
     const id = setInterval(() => setNow(Date.now()), 30_000);
     return () => clearInterval(id);
   }, []);
@@ -72,7 +83,7 @@ export function SukunApp() {
 
         {screen !== "welcome" && (
           <nav className="absolute inset-x-0 bottom-0 z-10 grid grid-cols-4 border-t bg-card/95 px-2 pb-3 pt-2 backdrop-blur">
-            {([["home", Home, t.home], ["report", Megaphone, t.report], ["updates", Radio, t.updates], ["mine", ListChecks, t.mine]] as const).map(([s, Icon, label]) => (
+            {([["home", Home, t.home], ["report", Megaphone, t.report], ["updates", Radio, t.pulse], ["mine", ListChecks, t.mine]] as const).map(([s, Icon, label]) => (
               <button key={s} onClick={() => setScreen(s)} className={cn("flex flex-col items-center gap-1 rounded-2xl py-1.5 text-[11px] leading-tight transition-colors", screen === s ? "text-primary" : "text-muted-foreground")}>
                 <span className={cn("grid h-9 w-14 place-items-center rounded-full", screen === s && "bg-secondary")}><Icon className="h-5 w-5" /></span>
                 <span className="line-clamp-1 px-1">{label}</span>
@@ -121,7 +132,7 @@ function HomeScreen({ lang, go }: { lang: Lang; go: (s: Screen) => void }) {
   const t = T[lang];
   const actions = [
     { s: "report" as const, Icon: Megaphone, title: t.report, sub: t.reportSub, tone: "bg-peach-soft", icon: "bg-peach text-accent-foreground" },
-    { s: "updates" as const, Icon: Radio, title: t.hear, sub: t.hearSub, tone: "bg-sage-soft", icon: "bg-sage text-secondary-foreground" },
+    { s: "updates" as const, Icon: Radio, title: t.pulse, sub: t.pulseSub, tone: "bg-sage-soft", icon: "bg-sage text-secondary-foreground" },
     { s: "near" as const, Icon: MapPin, title: t.near, sub: t.nearSub, tone: "bg-sky-soft", icon: "bg-card text-primary" },
   ];
   return (
@@ -179,8 +190,11 @@ function Ask({ children }: { children: ReactNode }) {
 
 function ReportFlow({ lang, onCancel, onShare }: { lang: Lang; onCancel: () => void; onShare: (r: Report) => void }) {
   const t = T[lang];
-  const { supported, listening, listen, stop } = useSpeech(SPEECH_LANG[lang]);
+  const { supported, phase, listening, interim, listen, stop } = useSpeech(SPEECH_LANG[lang]);
   const [transcript, setTranscript] = useState("");
+  const [source, setSource] = useState<"voice" | "typed">("voice");
+  const [draft, setDraft] = useState("");
+  const [dir, setDir] = useState<Direction>();
   const [editing, setEditing] = useState(false);
   const [fail, setFail] = useState<SpeechFail | null>(null);
   const [route, setRoute] = useState<string>();
@@ -190,8 +204,8 @@ function ReportFlow({ lang, onCancel, onShare }: { lang: Lang; onCancel: () => v
   const [routeChecked, setRouteChecked] = useState(false);
   const [step, setStep] = useState<"speak" | "review">("speak");
 
-  const apply = (text: string) => {
-    setTranscript(text); setFail(null);
+  const apply = (text: string, from: "voice" | "typed" = source) => {
+    setTranscript(text); setFail(null); setSource(from);
     const p = parseUtterance(text);
     setCandidates(p.routeCandidates);
     setRoute(p.route); setRouteChecked(false);
@@ -201,10 +215,17 @@ function ReportFlow({ lang, onCancel, onShare }: { lang: Lang; onCancel: () => v
 
   const mic = () => {
     if (listening) { stop(); return; }
-    listen(apply, (f) => setFail(f));
+    setFail(null);
+    void listen((txt) => {
+      apply(txt, "voice");
+      const p = parseUtterance(txt);
+      const missing = !p.route ? t.needRoute : !(p.stop ?? stopName) ? t.needStop : !(p.category ?? cat) ? t.needIssue : "";
+      if (missing) speak(missing, SPEECH_LANG[lang]);
+    }, (f) => setFail(f));
   };
 
-  const summary = route && stopName && cat ? `${t.route} ${route}, ${stopName}: ${CATEGORY_LABEL[lang][cat]}.` : "";
+  const summary = route && stopName && cat ? `${t.route} ${route}, ${stopName}: ${CATEGORY_LABEL[lang][cat]}. ${t.review}.` : "";
+  const goReview = () => { setRouteChecked(true); setStep("review"); speak(summary, SPEECH_LANG[lang]); };
 
   if (step === "review" && route && stopName && cat) {
     return (
@@ -215,12 +236,15 @@ function ReportFlow({ lang, onCancel, onShare }: { lang: Lang; onCancel: () => v
             <Row icon={<Bus className="h-5 w-5" />} k={t.route} v={route} />
             <Row icon={<MapPin className="h-5 w-5" />} k={t.stop} v={stopName} />
             <Row icon={<Megaphone className="h-5 w-5" />} k={t.issue} v={CATEGORY_LABEL[lang][cat]} />
-            {transcript && <p className="mt-3 rounded-2xl bg-muted px-4 py-3 text-sm italic text-muted-foreground">“{transcript}”</p>}
+            <Row icon={<Radio className="h-5 w-5" />} k={t.service} v={`${serviceOf(route)}${dir ? " · " + (dir === "towards_city" ? t.towards : t.away) : ""}`} />
+            <Row icon={<Clock className="h-5 w-5" />} k={t.expires} v={`${EXPIRY_MS / 60000} ${t.min}`} />
+            {transcript && <p className="mt-3 rounded-2xl bg-muted px-4 py-3 text-sm italic text-muted-foreground"><span className="not-italic font-medium">{source === "voice" ? t.youSaid : t.typed}:</span> “{transcript}”</p>}
             <button onClick={() => speak(summary, SPEECH_LANG[lang])} className="mt-4 flex items-center gap-2 text-sm font-medium text-primary"><Volume2 className="h-4 w-4" />{t.readAloud}</button>
           </div>
           <p className="mt-4 flex gap-2 text-xs text-muted-foreground"><Users className="h-4 w-4 shrink-0" />{t.privacy}</p>
+          <p className="mt-2 flex gap-2 text-xs text-muted-foreground"><Info className="h-4 w-4 shrink-0" />{t.localNote}</p>
           <div className="mt-5 grid gap-3">
-            <button onClick={() => onShare({ id: `m${Date.now()}`, route, stop: stopName, category: cat, note: transcript, createdAt: Date.now(), mine: true, votes: { still: 0, not: 0, unsure: 0 } })}
+            <button onClick={() => onShare({ id: `m${Date.now()}`, route, stop: stopName, category: cat, ...(dir ? { direction: dir } : {}), note: transcript, createdAt: Date.now(), mine: true, votes: { still: 0, not: 0, unsure: 0 } })}
               className="flex items-center justify-center gap-2 rounded-full bg-primary py-4 font-display text-lg font-semibold text-primary-foreground shadow-soft"><Check className="h-5 w-5" />{t.correct}</button>
             <div className="grid grid-cols-2 gap-3">
               <button onClick={() => setStep("speak")} className="flex items-center justify-center gap-2 rounded-full border-2 bg-card py-3 font-medium"><Pencil className="h-4 w-4" />{t.edit}</button>
@@ -240,30 +264,37 @@ function ReportFlow({ lang, onCancel, onShare }: { lang: Lang; onCancel: () => v
       <Header title={t.report} back={onCancel} />
       <div className="space-y-5 px-5 pt-4">
         <div className="rounded-[2rem] bg-calm p-5 text-center">
-          <button onClick={mic} disabled={!supported} aria-label={t.tapSpeak} className="relative mx-auto grid h-24 w-24 place-items-center disabled:opacity-50">
+          <button onClick={mic} disabled={supported === false || phase === "processing"} aria-label={listening ? t.tapStop : t.tapSpeak} className="relative mx-auto grid h-24 w-24 place-items-center disabled:opacity-50">
             {listening && <span className="absolute inset-0 rounded-full bg-primary/40 animate-breathe" />}
             <span className={cn("relative grid h-20 w-20 place-items-center rounded-full text-primary-foreground shadow-soft", listening ? "bg-peach" : "bg-primary")}><Mic className="h-9 w-9" /></span>
           </button>
-          <p className="mt-3 font-display text-lg">{listening ? t.listening : t.tapSpeak}</p>
-          {!supported && <p className="mt-2 text-sm text-muted-foreground">{t.noMic}</p>}
-          <button onClick={() => apply(SAMPLE_PHRASES[lang])} className="mx-auto mt-3 flex items-center gap-2 rounded-full bg-card px-4 py-2 text-sm text-primary">
-            <Sparkles className="h-4 w-4" />{t.tryPhrase}
-          </button>
+          <p className="mt-3 font-display text-lg" aria-live="polite">{phaseText(phase, t)}</p>
+          {interim && <p className="mt-2 text-base italic text-muted-foreground">“{interim}”</p>}
+          {supported === false && <p className="mt-2 text-sm text-muted-foreground">{t.unsupported}</p>}
           <p className="mt-2 text-[11px] text-muted-foreground">{t.demoMode}</p>
         </div>
 
-        {fail && <Ask>{fail === "noisy" ? t.noisy : t.noMic}</Ask>}
+        {fail && <Ask>{failText(fail, t)}</Ask>}
+
+        {!transcript && (
+          <div className="rounded-3xl border bg-card p-4">
+            <textarea value={draft} onChange={(e) => setDraft(e.target.value)} rows={2} placeholder={t.typeHere} aria-label={t.typeHere} className="w-full rounded-2xl border bg-background p-3 text-base outline-hidden focus:ring-3 focus:ring-ring/40" />
+            <div className="mt-2 flex flex-wrap gap-2">
+              <button disabled={!draft.trim()} onClick={() => apply(draft.trim(), "typed")} className="rounded-full bg-primary px-4 py-2 text-sm text-primary-foreground disabled:opacity-40">{t.useText}</button>
+              <button onClick={() => setDraft(SAMPLE_PHRASES[lang])} className="flex items-center gap-2 rounded-full bg-muted px-4 py-2 text-sm text-primary"><Sparkles className="h-4 w-4" />{t.tryPhrase}</button>
+            </div>
+          </div>
+        )}
 
         {transcript && (
           <div className="rounded-3xl border bg-card p-4">
-            <div className="flex items-center justify-between"><p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{t.youSaid}</p>
+            <div className="flex items-center justify-between"><p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{source === "voice" ? t.youSaid : t.typed}</p>
               <button onClick={() => setEditing((e) => !e)} className="flex items-center gap-1 text-sm text-primary"><Keyboard className="h-4 w-4" />{t.editWords}</button></div>
             {editing ? (
-              <textarea value={transcript} onChange={(e) => apply(e.target.value)} rows={3} className="mt-2 w-full rounded-2xl border bg-background p-3 text-base outline-hidden focus:ring-3 focus:ring-ring/40" />
+              <textarea value={transcript} onChange={(e) => apply(e.target.value, "typed")} rows={3} className="mt-2 w-full rounded-2xl border bg-background p-3 text-base outline-hidden focus:ring-3 focus:ring-ring/40" />
             ) : <p className="mt-2 text-lg leading-snug">“{transcript}”</p>}
           </div>
         )}
-        {!transcript && <p className="text-center text-sm text-muted-foreground">{t.typeInstead}</p>}
 
         <section className="space-y-2">
           <h3 className="font-display text-lg font-semibold">{t.route}</h3>
@@ -282,13 +313,21 @@ function ReportFlow({ lang, onCancel, onShare }: { lang: Lang; onCancel: () => v
           {!cat && transcript && <Ask>{t.needIssue}</Ask>}
           <Chips items={CATS} value={cat} onPick={setCat} label={(v) => CATEGORY_LABEL[lang][v]} />
         </section>
+        <section className="space-y-2">
+          <h3 className="font-display text-lg font-semibold">{t.direction}</h3>
+          <Chips items={["towards_city", "away_city", "unknown"] as const} value={dir ?? "unknown"} onPick={(v) => setDir(v === "unknown" ? undefined : v)} label={(v) => (v === "towards_city" ? t.towards : v === "away_city" ? t.away : t.dirUnknown)} />
+        </section>
 
-        <button disabled={!route || !stopName || !cat} onClick={() => { setRouteChecked(true); setStep("review"); }}
+        <button disabled={!route || !stopName || !cat} onClick={goReview}
           className="w-full rounded-full bg-primary py-4 font-display text-lg font-semibold text-primary-foreground shadow-soft disabled:opacity-40">{t.review} →</button>
       </div>
     </div>
   );
 }
+
+type Dict = (typeof T)[Lang];
+function phaseText(p: SpeechPhase, t: Dict) { return p === "requesting" ? t.requesting : p === "listening" ? t.listening : p === "processing" ? t.processing : t.tapSpeak; }
+function failText(f: SpeechFail, t: Dict) { return f === "denied" ? t.denied : f === "silent" ? t.silent : f === "network" ? t.network : f === "unsupported" ? t.unsupported : t.noisy; }
 
 function Row({ icon, k, v }: { icon: ReactNode; k: string; v: string }) {
   return (
@@ -308,24 +347,54 @@ function UpdatesScreen({ lang, reports, now, vote, mode, back }: { lang: Lang; r
   const t = T[lang];
   const [filter, setFilter] = useState<string>();
   const [voted, setVoted] = useState<Record<string, Vote>>({});
+  const { supported, phase, listening, interim, listen, stop } = useSpeech(SPEECH_LANG[lang]);
+  const [asked, setAsked] = useState("");
+  const [fail, setFail] = useState<SpeechFail | null>(null);
   const groups = useMemo(() => groupReports(reports, now).filter((g) => !filter || (mode === "route" ? g.route === filter : g.stop === filter)), [reports, now, filter, mode]);
   const active = groups.filter((g) => g.status !== "expired");
 
-  const summarize = () => {
-    const text = active.length === 0 ? t.noReports : active.slice(0, 3).map((g) => `${t.route} ${g.route}, ${g.stop}: ${CATEGORY_LABEL[lang][g.category]}, ${mins(now, g.latest)} ${t.ago}. ${STATUS_LABEL[lang][g.status]}.`).join(" ");
-    speak(text, SPEECH_LANG[lang]);
+  const describe = (list: Group[]) => list.length === 0 ? t.noReports : list.slice(0, 3).map((g) => `${t.route} ${g.route}, ${g.stop}: ${CATEGORY_LABEL[lang][g.category]}, ${mins(now, g.latest)} ${t.ago}. ${STATUS_LABEL[lang][g.status]}. ${g.reports.length === 1 ? t.oneReport : t.manyReports}`).join(" ");
+  const summarize = () => speak(describe(active), SPEECH_LANG[lang]);
+  const ask = () => {
+    if (listening) { stop(); return; }
+    setFail(null);
+    void listen((txt) => {
+      setAsked(txt);
+      const r = parseRouteQuery(txt);
+      if (!r) { speak(t.noRouteHeard, SPEECH_LANG[lang]); return; }
+      setFilter(r);
+      const list = groupReports(reports, now).filter((g) => g.route === r && g.status !== "expired");
+      speak(describe(list), SPEECH_LANG[lang]);
+    }, setFail);
   };
 
   return (
     <div>
-      <Header title={mode === "route" ? t.hear : t.near} back={back} />
+      <Header title={mode === "route" ? t.pulse : t.near} back={back} />
       <div className="space-y-4 px-5 pt-4">
+        {mode === "route" && (
+          <div className="rounded-[2rem] bg-calm p-4">
+            <div className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-4">
+              <button onClick={ask} disabled={supported === false || phase === "processing"} aria-label={listening ? t.tapStop : t.tapSpeak} className="relative grid h-16 w-16 place-items-center disabled:opacity-50">
+                {listening && <span className="absolute inset-0 rounded-full bg-primary/40 animate-breathe" />}
+                <span className={cn("relative grid h-14 w-14 place-items-center rounded-full text-primary-foreground shadow-soft", listening ? "bg-peach" : "bg-primary")}><Mic className="h-6 w-6" /></span>
+              </button>
+              <div className="min-w-0">
+                <p className="font-display text-base font-semibold" aria-live="polite">{phase === "idle" ? t.askUpdates : phaseText(phase, t)}</p>
+                {(interim || asked) && <p className="truncate text-sm italic text-muted-foreground">{t.youAsked}: “{interim || asked}”</p>}
+                {supported === false && <p className="text-xs text-muted-foreground">{t.unsupported}</p>}
+              </div>
+            </div>
+            {fail && <div className="mt-3"><Ask>{failText(fail, t)}</Ask></div>}
+          </div>
+        )}
         <p className="text-sm font-medium text-muted-foreground">{mode === "route" ? t.pickRoute : t.pickStop}</p>
         <div className="-mx-5 flex gap-2 overflow-x-auto px-5 pb-1">
           {[undefined, ...(mode === "route" ? DEMO_ROUTES : DEMO_STOPS)].map((v) => (
             <button key={v ?? "all"} onClick={() => setFilter(v)} className={cn("shrink-0 rounded-full border-2 px-4 py-2 text-sm font-medium", filter === v ? "border-primary bg-primary text-primary-foreground" : "border-border bg-card")}>{v ?? t.allRoutes}</button>
           ))}
         </div>
+        <p className="flex gap-2 rounded-2xl bg-sage-soft px-4 py-3 text-xs text-secondary-foreground"><Info className="h-4 w-4 shrink-0" />{t.notOfficial}</p>
         <button onClick={summarize} className="flex w-full items-center justify-center gap-2 rounded-full bg-secondary py-3.5 font-display text-lg font-semibold text-secondary-foreground"><Volume2 className="h-5 w-5" />{t.hearSummary}</button>
 
         {groups.length === 0 && <div className="rounded-3xl bg-muted p-6 text-center text-muted-foreground"><Leaf className="mx-auto mb-2 h-8 w-8 text-sage" />{t.noReports}</div>}
@@ -334,14 +403,16 @@ function UpdatesScreen({ lang, reports, now, vote, mode, back }: { lang: Lang; r
           <article key={g.key} className={cn("rounded-3xl border bg-card p-4", g.status === "expired" && "opacity-60")}>
             <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-3">
               <div className="min-w-0">
-                <p className="font-display text-xl font-bold leading-tight">{t.route} {g.route}</p>
+                <p className="font-display text-xl font-bold leading-tight">{g.service} · {t.route} {g.route.replace("BRTS ", "")}</p>
                 <p className="flex items-center gap-1 text-sm text-muted-foreground"><MapPin className="h-3.5 w-3.5 shrink-0" /><span className="truncate">{g.stop}</span></p>
               </div>
               <span className={cn("rounded-full px-3 py-1 text-xs font-medium", STATUS_TONE[g.status])}>{STATUS_LABEL[lang][g.status]}</span>
             </div>
             <p className="mt-3 text-base font-medium">{CATEGORY_LABEL[lang][g.category]}</p>
             <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
-              <span className="flex items-center gap-1"><Clock className="h-3.5 w-3.5" />{mins(now, g.latest)} {t.ago}</span>
+              <span className="flex items-center gap-1"><Clock className="h-3.5 w-3.5" />{t.observed} {mins(now, g.latest)} {t.ago}</span>
+              <span>{g.status === "expired" ? t.expiredAt : `${t.expires} ${Math.max(1, Math.round((g.latest + EXPIRY_MS - now) / 60000))} ${t.min}`}</span>
+              {g.reports[0]?.direction && <span>{g.reports[0].direction === "towards_city" ? t.towards : t.away}</span>}
               <span className="flex items-center gap-1"><Users className="h-3.5 w-3.5" />{g.reports.length} {t.passengers}</span>
               {(g.still > 0 || g.not > 0) && <span>{g.still} {t.agree} · {g.not} {t.disagree}</span>}
             </div>

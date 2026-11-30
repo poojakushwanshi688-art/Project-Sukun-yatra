@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { groupReports, groupStatus, parseUtterance, EXPIRY_MS, type Report } from "@/lib/sukun";
+import { groupReports, groupStatus, parseUtterance, parseRouteQuery, EXPIRY_MS, type Report } from "@/lib/sukun";
 
 describe("parseUtterance", () => {
   it("reads route 24 overcrowding from mixed Hindi", () => {
@@ -30,4 +30,18 @@ describe("grouping and status", () => {
   it("several passengers make it community-supported", () => expect(groupStatus(2, 1, 0, now, now)).toBe("supported"));
   it("disagreement shows as conflicting", () => expect(groupStatus(1, 1, 1, now, now)).toBe("conflicting"));
   it("old reports expire", () => expect(groupStatus(3, 3, 0, now - EXPIRY_MS - 1, now)).toBe("expired"));
+});
+
+describe("Passenger Pulse time window", () => {
+  const now = 1_000_000_000;
+  const base = { route: "24", stop: "Paldi", category: "overcrowding" as const, note: "", votes: { still: 0, not: 0, unsure: 0 } };
+  it("does not group matching reports far apart in time", () => {
+    expect(groupReports([{ ...base, id: "a", createdAt: now }, { ...base, id: "b", createdAt: now - 2 * 60 * 60 * 1000 }], now)).toHaveLength(2);
+  });
+  it("does not group different stops", () => {
+    expect(groupReports([{ ...base, id: "a", createdAt: now }, { ...base, id: "b", stop: "Vasna", createdAt: now }], now)).toHaveLength(2);
+  });
+  it("reads the route from a spoken question", () => {
+    expect(parseRouteQuery("Any updates on Route 24?")).toBe("24");
+  });
 });
