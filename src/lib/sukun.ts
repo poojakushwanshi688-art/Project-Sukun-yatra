@@ -102,7 +102,7 @@ export function expiresAt(r: Pick<Report, "createdAt">) { return r.createdAt + E
 export function groupReports(reports: Report[], now: number): Group[] {
   const map = new Map<string, Report[]>();
   const sorted = [...reports].sort((a, b) => a.createdAt - b.createdAt);
-  const clusters: { base: string; dir?: Direction; last: number; key: string }[] = [];
+  const clusters: { base: string; dir: Direction | undefined; last: number; key: string }[] = [];
   for (const r of sorted) {
     const base = `${r.route}|${r.stop}|${r.category}`;
     const c = clusters.find((x) => x.base === base && r.createdAt - x.last <= GROUP_WINDOW_MS && (!x.dir || !r.direction || x.dir === r.direction));
