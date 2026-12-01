@@ -1,0 +1,8 @@
+
+services:
+  sukun-yatra:
+    build: .
+    container_name: sukun-yatra
+    ports:
+      - "3000:3000"
+    restart: unless-stopped
