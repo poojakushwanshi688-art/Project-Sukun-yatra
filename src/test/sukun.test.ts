@@ -28,6 +28,21 @@ describe("grouping and status", () => {
   });
   it("a single report is unconfirmed", () => expect(groupStatus(1, 0, 0, now, now)).toBe("unconfirmed"));
   it("several passengers make it community-supported", () => expect(groupStatus(2, 1, 0, now, now)).toBe("supported"));
+  it("one passenger plus one 'still happening' is community-supported", () => expect(groupStatus(1, 1, 0, now, now)).toBe("supported"));
+  it("two reports from the same passenger stay unconfirmed", () => {
+    const g = groupReports([{ ...r("a", 1000), userId: "u1" }, { ...r("b", 2000), userId: "u1" }], now)[0]!;
+    expect(g.reporters).toBe(1);
+    expect(g.status).toBe("unconfirmed");
+  });
+  it("two different passengers make it community-supported", () => {
+    expect(groupReports([{ ...r("a", 1000), userId: "u1" }, { ...r("b", 2000), userId: "u2" }], now)[0]!.status).toBe("supported");
+  });
+  it("crowding reports expire after 45 minutes", () => {
+    expect(groupReports([r("a", 46 * 60 * 1000)], now)[0]!.status).toBe("expired");
+  });
+  it("demo samples never merge with real reports", () => {
+    expect(groupReports([{ ...r("a", 1000), demo: true }, r("b", 2000)], now)).toHaveLength(2);
+  });
   it("disagreement shows as conflicting", () => expect(groupStatus(1, 1, 1, now, now)).toBe("conflicting"));
   it("old reports expire", () => expect(groupStatus(3, 3, 0, now - EXPIRY_MS - 1, now)).toBe("expired"));
 });

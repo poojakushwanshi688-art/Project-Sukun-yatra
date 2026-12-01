@@ -14,6 +14,13 @@ export interface Report {
   note: string;
   createdAt: number;
   mine?: boolean;
+  /** reporter id; distinct reporters count as independent observations */
+  userId?: string;
+  demo?: boolean;
+  photoPath?: string;
+  source?: "voice" | "typed";
+  withdrawn?: boolean;
+  myVote?: Vote;
   votes: { still: number; not: number; unsure: number };
 }
 
@@ -72,6 +79,14 @@ export function parseRouteQuery(text: string): string | undefined {
 }
 
 export const EXPIRY_MS = 90 * 60 * 1000;
+/** Configurable per issue: crowding and missed-stop reports go stale fastest. */
+export const EXPIRY_BY_CATEGORY: Record<Category, number> = {
+  overcrowding: 45 * 60 * 1000,
+  passed: 45 * 60 * 1000,
+  exiting: 60 * 60 * 1000,
+  waiting: 60 * 60 * 1000,
+  other: EXPIRY_MS,
+};
 
 export interface Group {
   key: string;
@@ -80,23 +95,27 @@ export interface Group {
   stop: string;
   category: Category;
   reports: Report[];
+  /** distinct passengers who reported it */
+  reporters: number;
   latest: number;
+  expiresAt: number;
   still: number;
   not: number;
   status: GroupStatus;
 }
 
-export function groupStatus(count: number, still: number, not: number, latest: number, now: number): GroupStatus {
-  if (now - latest > EXPIRY_MS) return "expired";
+/** independent = distinct reporters; "still happening" answers count as matching observations. */
+export function groupStatus(independent: number, still: number, not: number, latest: number, now: number, expiryMs: number = EXPIRY_MS): GroupStatus {
+  if (now - latest > expiryMs) return "expired";
   if (not > 0 && not >= Math.max(1, still)) return "conflicting";
-  if (count + still >= 3) return "supported";
+  if (independent + still >= 2) return "supported";
   return "unconfirmed";
 }
 
 export const GROUP_WINDOW_MS = 45 * 60 * 1000;
 
 export function serviceOf(route: string): Service { return route.startsWith("BRTS") ? "BRTS" : "AMTS"; }
-export function expiresAt(r: Pick<Report, "createdAt">) { return r.createdAt + EXPIRY_MS; }
+export function expiresAt(r: Pick<Report, "createdAt" | "category">) { return r.createdAt + EXPIRY_BY_CATEGORY[r.category]; }
 
 /** Similar reports become one update only when route, stop, issue, direction (if both known) and time window match. */
 export function groupReports(reports: Report[], now: number): Group[] {
@@ -104,7 +123,7 @@ export function groupReports(reports: Report[], now: number): Group[] {
   const sorted = [...reports].sort((a, b) => a.createdAt - b.createdAt);
   const clusters: { base: string; dir: Direction | undefined; last: number; key: string }[] = [];
   for (const r of sorted) {
-    const base = `${r.route}|${r.stop}|${r.category}`;
+    const base = `${r.demo ? "demo" : "real"}|${r.route}|${r.stop}|${r.category}`;
     const c = clusters.find((x) => x.base === base && r.createdAt - x.last <= GROUP_WINDOW_MS && (!x.dir || !r.direction || x.dir === r.direction));
     if (c) { c.last = r.createdAt; c.dir = c.dir ?? r.direction; map.get(c.key)!.push(r); }
     else { const key = `${base}|${r.createdAt}`; clusters.push({ base, dir: r.direction, last: r.createdAt, key }); map.set(key, [r]); }
@@ -115,7 +134,9 @@ export function groupReports(reports: Report[], now: number): Group[] {
       const latest = Math.max(...rs.map((r) => r.createdAt));
       const still = rs.reduce((a, r) => a + r.votes.still, 0);
       const not = rs.reduce((a, r) => a + r.votes.not, 0);
-      return { key, service: serviceOf(first.route), route: first.route, stop: first.stop, category: first.category, reports: rs, latest, still, not, status: groupStatus(rs.length, still, not, latest, now) };
+      const reporters = new Set(rs.map((r) => r.userId ?? r.id)).size;
+      const exp = EXPIRY_BY_CATEGORY[first.category];
+      return { key, service: serviceOf(first.route), route: first.route, stop: first.stop, category: first.category, reports: rs, reporters, latest, expiresAt: latest + exp, still, not, status: groupStatus(reporters, still, not, latest, now, exp) };
     })
     .sort((a, b) => (a.status === "expired" ? 1 : 0) - (b.status === "expired" ? 1 : 0) || b.latest - a.latest);
 }
@@ -123,9 +144,9 @@ export function groupReports(reports: Report[], now: number): Group[] {
 export function seedReports(now: number): Report[] {
   const m = 60 * 1000;
   return [
-    { id: "d1", route: "24", stop: "Paldi", category: "overcrowding", note: "Demo: bus very full in the morning", createdAt: now - 12 * m, votes: { still: 1, not: 0, unsure: 0 } },
-    { id: "d2", route: "BRTS 1", stop: "Shivranjani", category: "waiting", note: "Demo: waiting over 20 minutes", createdAt: now - 25 * m, votes: { still: 0, not: 0, unsure: 1 } },
-    { id: "d3", route: "56", stop: "Maninagar", category: "passed", note: "Demo: bus passed without stopping", createdAt: now - 40 * m, votes: { still: 1, not: 2, unsure: 0 } },
-    { id: "d4", route: "112", stop: "Naroda", category: "exiting", note: "Demo: hard to get off at rear door", createdAt: now - 150 * m, votes: { still: 0, not: 0, unsure: 0 } },
+    { demo: true, id: "d1", route: "24", stop: "Paldi", category: "overcrowding", note: "Demo: bus very full in the morning", createdAt: now - 12 * m, votes: { still: 1, not: 0, unsure: 0 } },
+    { demo: true, id: "d2", route: "BRTS 1", stop: "Shivranjani", category: "waiting", note: "Demo: waiting over 20 minutes", createdAt: now - 25 * m, votes: { still: 0, not: 0, unsure: 1 } },
+    { demo: true, id: "d3", route: "56", stop: "Maninagar", category: "passed", note: "Demo: bus passed without stopping", createdAt: now - 40 * m, votes: { still: 1, not: 2, unsure: 0 } },
+    { demo: true, id: "d4", route: "112", stop: "Naroda", category: "exiting", note: "Demo: hard to get off at rear door", createdAt: now - 150 * m, votes: { still: 0, not: 0, unsure: 0 } },
   ];
 }
